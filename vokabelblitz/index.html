@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Vokabelblitz</title>
+<meta name="description" content="Vokabeln schnell lernen – offline, ohne Konto.">
+<meta name="theme-color" content="#4255ff">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Vokabelblitz">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<nav class="topbar">
+  <a href="#/" class="brand"><span class="logo">⚡</span> Vokabelblitz</a>
+  <div class="topnav">
+    <a href="#/review" class="nav-review" title="Fällige Karten wiederholen">Wiederholen <span id="dueBadge" class="badge" hidden></span></a>
+    <a href="#/settings" title="Einstellungen" aria-label="Einstellungen">⚙︎</a>
+  </div>
+</nav>
+<main id="app" tabindex="-1"></main>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>
