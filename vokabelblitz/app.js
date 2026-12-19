@@ -59,6 +59,20 @@ const S = () => Store.data.settings;
 const getSet = id => Store.data.sets.find(s => s.id === id);
 
 function makeCard(a, b) { return { id: uid(), a: String(a ?? '').trim(), b: String(b ?? '').trim(), star: false, learn: 0, srs: null }; }
+// Fremde Daten (Backup-Import): nur bekannte Felder mit sauberen Werten übernehmen – sonst ließe sich HTML/Code einschleusen
+const cleanId = v => String(v ?? '').replace(/[^a-z0-9]/gi, '').slice(0, 40) || uid();
+const cleanNum = (v, d = 0) => (Number.isFinite(+v) ? +v : d);
+function cleanCard(c) {
+  const s = c?.srs && typeof c.srs === 'object' ? c.srs : null;
+  return { ...makeCard(c?.a, c?.b), id: cleanId(c?.id), star: !!c?.star, learn: Math.min(2, Math.max(0, c?.learn | 0)),
+    srs: s ? { reps: cleanNum(s.reps), ivl: cleanNum(s.ivl), ease: cleanNum(s.ease, 2.5), lapses: cleanNum(s.lapses), due: cleanNum(s.due) } : null };
+}
+function cleanSet(s) {
+  return { id: cleanId(s?.id), title: String(s?.title ?? '').slice(0, 300), desc: String(s?.desc ?? '').slice(0, 2000),
+    langA: String(s?.langA ?? '').slice(0, 20), langB: String(s?.langB ?? '').slice(0, 20), dir: s?.dir in DIRS ? s.dir : 'a',
+    created: cleanNum(s?.created, Date.now()), updated: cleanNum(s?.updated, Date.now()), cards: (Array.isArray(s?.cards) ? s.cards : []).map(cleanCard) };
+}
+const cleanCounts = o => Object.fromEntries(Object.entries(o && typeof o === 'object' ? o : {}).filter(([k, v]) => /^[\w:-]{1,60}$/.test(k) && Number.isFinite(+v)).map(([k, v]) => [k, +v]));
 function sampleSet() {
   const words = [
     ['the decision', 'die Entscheidung'], ['to improve', 'verbessern'], ['reliable', 'zuverlässig'], ['the knowledge', 'das Wissen'],
@@ -294,7 +308,7 @@ function viewHome() {
     </div>
     ${sets.length > 5 ? `<input class="search" type="search" placeholder="Sets durchsuchen…" data-search style="margin-bottom:12px">` : ''}
     <div class="set-list">
-      ${sets.map(s => `<a class="set-card" href="#/set/${s.id}" data-title="${esc(s.title.toLowerCase())}">
+      ${sets.map(s => `<a class="set-card" href="#/set/${esc(s.id)}" data-title="${esc(s.title.toLowerCase())}">
           <h3>${esc(s.title)}</h3>
           <p class="muted small" style="margin:0 0 10px">${plural(s.cards.length, 'Begriff', 'Begriffe')}${setStats(s).due ? ` · <b style="color:var(--bad)">${setStats(s).due} fällig</b>` : ''}</p>
           ${bar(s)}
@@ -325,10 +339,10 @@ function viewSet(set) {
     ${set.desc ? `<p class="muted" style="margin-top:0">${esc(set.desc)}</p>` : ''}
     <div class="row small muted">${plural(n, 'Begriff', 'Begriffe')} · <span class="lvl l2"></span>${m} gemeistert · <span class="lvl l1"></span>${f} vertraut · ${fresh} noch nie wiederholt</div>
     <div style="margin-top:8px">${bar(set)}</div>
-    ${n ? `<div class="modes">${modes.map(([k, i, t, s]) => `<a class="mode" href="#/${k}/${set.id}"><span class="ico">${i}</span><b>${t}</b><small>${s}</small></a>`).join('')}</div>`
-      : `<p class="panel">Dieses Set ist noch leer. <a href="#/edit/${set.id}">Begriffe hinzufügen</a></p>`}
+    ${n ? `<div class="modes">${modes.map(([k, i, t, s]) => `<a class="mode" href="#/${k}/${esc(set.id)}"><span class="ico">${i}</span><b>${t}</b><small>${s}</small></a>`).join('')}</div>`
+      : `<p class="panel">Dieses Set ist noch leer. <a href="#/edit/${esc(set.id)}">Begriffe hinzufügen</a></p>`}
     <div class="row" style="margin-top:14px">
-      <a class="btn" href="#/edit/${set.id}">✏️ Bearbeiten</a>
+      <a class="btn" href="#/edit/${esc(set.id)}">✏️ Bearbeiten</a>
       <button class="btn" data-act="export">⤓ Exportieren</button>
       <button class="btn" data-act="dup">Duplizieren</button>
       <span class="spacer"></span>
@@ -342,7 +356,7 @@ function viewSet(set) {
         <div class="d">${esc(c.b)}</div>
         <div class="acts row" style="gap:0;flex-wrap:nowrap">
           ${sayBtn(c.a, set.langA)}
-          <button class="icon-btn ${c.star ? 'on' : ''}" data-star="${c.id}" title="Markieren">${c.star ? '★' : '☆'}</button>
+          <button class="icon-btn ${c.star ? 'on' : ''}" data-star="${esc(c.id)}" title="Markieren">${c.star ? '★' : '☆'}</button>
         </div></li>`).join('')}
     </ul>`;
   app.onclick = e => {
@@ -358,7 +372,7 @@ function viewSet(set) {
     if (act === 'dup') {
       const copy = { ...JSON.parse(JSON.stringify(set)), id: uid(), title: set.title + ' (Kopie)', created: Date.now(), updated: Date.now() };
       copy.cards = copy.cards.map(c => ({ ...makeCard(c.a, c.b), star: c.star }));
-      Store.data.sets.push(copy); Store.save(); location.hash = `#/set/${copy.id}`;
+      Store.data.sets.push(copy); Store.save(); location.hash = `#/set/${esc(copy.id)}`;
     }
     if (act === 'export') exportSet(set);
   };
@@ -397,7 +411,7 @@ function viewEdit(set) {
   const draft = set ? JSON.parse(JSON.stringify(set)) : { id: uid(), title: '', desc: '', langA: '', langB: 'de-DE', dir: 'a', created: Date.now(), cards: [makeCard('', ''), makeCard('', ''), makeCard('', '')] };
   let dirty = false;
   const langOpts = v => LANGS.map(([c, n]) => `<option value="${c}" ${c === v ? 'selected' : ''}>${n}</option>`).join('');
-  const rowHtml = (c, i) => `<div class="edit-row" data-id="${c.id}">
+  const rowHtml = (c, i) => `<div class="edit-row" data-id="${esc(c.id)}">
       <span class="num">${i + 1}</span>
       <textarea class="input" rows="1" data-f="a" placeholder="Begriff" aria-label="Begriff">${esc(c.a)}</textarea>
       <textarea class="input" rows="1" data-f="b" placeholder="Definition" aria-label="Definition">${esc(c.b)}</textarea>
@@ -470,7 +484,7 @@ function viewEdit(set) {
     for (const c of cards) { const o = old[c.id]; if (o && (o.a !== c.a || o.b !== c.b)) { c.learn = 0; } }
     const result = { ...draft, title: draft.title.trim(), desc: draft.desc.trim(), cards, updated: Date.now() };
     if (isNew) Store.data.sets.push(result); else Object.assign(set, result);
-    Store.save(); dirty = false; toast('Gespeichert'); location.hash = `#/set/${result.id}`;
+    Store.save(); dirty = false; toast('Gespeichert'); location.hash = `#/set/${esc(result.id)}`;
   };
   app.onclick = e => {
     if (e.target.closest('[data-del]')) {
@@ -510,7 +524,7 @@ function viewEdit(set) {
 
 /* ---------- gemeinsame Bausteine für Lernmodi ---------- */
 function modeHead(set, title, tools = '') {
-  return `<header class="mode-head"><a class="back" href="#/set/${set.id}">←</a><h1>${title}</h1><div class="tools">${tools}</div></header>`;
+  return `<header class="mode-head"><a class="back" href="#/set/${esc(set.id)}">←</a><h1>${title}</h1><div class="tools">${tools}</div></header>`;
 }
 function starFilter(set, key) {
   const has = set.cards.some(c => c.star);
@@ -599,7 +613,7 @@ function viewFlash(set) {
       <div class="row" style="justify-content:center">
         ${unknown.length ? `<button class="btn primary" data-act="again-unknown">Die ${unknown.length} nochmal <kbd>Enter</kbd></button>` : ''}
         <button class="btn ${unknown.length ? '' : 'primary'}" data-act="restart">Von vorne</button>
-        <a class="btn" href="#/learn/${set.id}">Weiter mit Lernen</a>
+        <a class="btn" href="#/learn/${esc(set.id)}">Weiter mit Lernen</a>
       </div></div>`;
   };
   app.onclick = e => {
@@ -777,8 +791,8 @@ function viewLearn(set) {
       <div class="celebrate">🏆</div><h2 style="margin:0">Alle ${n} Begriffe gemeistert!</h2>
       <p class="muted">Die Karten sind jetzt in der Langzeitwiederholung und kommen wieder, kurz bevor du sie vergessen würdest.</p>
       <div class="row" style="justify-content:center">
-        <a class="btn primary" href="#/test/${set.id}">Test machen</a>
-        <a class="btn" href="#/match/${set.id}">Zuordnen spielen</a>
+        <a class="btn primary" href="#/test/${esc(set.id)}">Test machen</a>
+        <a class="btn" href="#/match/${esc(set.id)}">Zuordnen spielen</a>
         <button class="btn" data-act="reset">Lernen neu starten</button>
       </div></div>`;
     bindHead();
@@ -963,7 +977,7 @@ function viewTest(set) {
       app.onclick = ev => {
         const a = ev.target.closest('[data-act]')?.dataset.act;
         if (a === 'new') setup();
-        if (a === 'learnwrong') { wrongCards.forEach(c => c.learn = 0); Store.save(); location.hash = `#/learn/${set.id}`; }
+        if (a === 'learnwrong') { wrongCards.forEach(c => c.learn = 0); Store.save(); location.hash = `#/learn/${esc(set.id)}`; }
       };
     };
   };
@@ -1006,7 +1020,7 @@ function viewMatch(set) {
             app.innerHTML = modeHead(set, 'Zuordnen') + `<div class="qcard center stack"><div class="celebrate">${rec ? '🏆' : '⏱️'}</div>
               <h2 style="margin:0">${(ms / 1000).toFixed(1).replace('.', ',')} Sekunden</h2>
               <p class="muted">${rec ? (prev ? 'Neue Bestzeit!' : 'Erste Bestzeit gesetzt!') : `Bestzeit: ${(prev / 1000).toFixed(1).replace('.', ',')} s`}</p>
-              <div class="row" style="justify-content:center"><button class="btn primary" data-act="again">Nochmal <kbd>Enter</kbd></button><a class="btn" href="#/set/${set.id}">Zurück zum Set</a></div></div>`;
+              <div class="row" style="justify-content:center"><button class="btn primary" data-act="again">Nochmal <kbd>Enter</kbd></button><a class="btn" href="#/set/${esc(set.id)}">Zurück zum Set</a></div></div>`;
             app.onclick = ev => { if (ev.target.closest('[data-act=again]')) start(); };
             keyHandler = ev => { if (ev.key === 'Enter') start(); };
           }, 300);
@@ -1076,7 +1090,7 @@ function viewBlitz(set) {
       app.innerHTML = modeHead(set, 'Blitzrunde') + `<div class="qcard center stack"><div class="celebrate">${rec ? '🏆' : '⚡'}</div>
         <h2 style="margin:0">${score} Punkte</h2><p class="muted">${right} richtig · ${wrong} falsch${rec ? ' · Neuer Rekord!' : ` · Rekord: ${best()}`}</p>
         ${missed.size ? `<ul class="term-list" style="text-align:left">${[...missed.values()].map(c => `<li><div class="t">${esc(c.a)}</div><div class="d">${esc(c.b)}</div><div></div></li>`).join('')}</ul>` : ''}
-        <div class="row" style="justify-content:center"><button class="btn primary" data-act="go">Nochmal <kbd>Enter</kbd></button><a class="btn" href="#/set/${set.id}">Zurück zum Set</a></div></div>`;
+        <div class="row" style="justify-content:center"><button class="btn primary" data-act="go">Nochmal <kbd>Enter</kbd></button><a class="btn" href="#/set/${esc(set.id)}">Zurück zum Set</a></div></div>`;
       app.onclick = e => { if (e.target.closest('[data-act=go]')) play(); };
       later(() => { keyHandler = e => { if (e.key === 'Enter') play(); }; }, 600);
     };
@@ -1096,7 +1110,7 @@ function viewSpell(set) {
     if (i >= cards.length) return done();
     const c = cards[i]; const q = qa(set, c, set.dir === 'mix' ? 'a' : null);
     if (!q.al || q.al === 'la') {
-      app.innerHTML = head() + `<p class="panel">Für die Antwortseite („${esc(q.aside)}“) ist keine Sprache mit Stimme eingestellt. <a href="#/edit/${set.id}">Sprache im Set festlegen</a> oder oben die Richtung wechseln.</p>`;
+      app.innerHTML = head() + `<p class="panel">Für die Antwortseite („${esc(q.aside)}“) ist keine Sprache mit Stimme eingestellt. <a href="#/edit/${esc(set.id)}">Sprache im Set festlegen</a> oder oben die Richtung wechseln.</p>`;
       bindDir(set); bindStar(set, key); return;
     }
     let answered = false;
@@ -1189,12 +1203,13 @@ function viewSettings() {
         const d = JSON.parse(txt);
         if (!Array.isArray(d.sets)) throw new Error('kein Vokabelblitz-Backup');
         let added = 0, replaced = 0;
-        for (const set of d.sets) {
-          if (!set || !Array.isArray(set.cards)) continue;
+        for (const raw of d.sets) {
+          if (!raw || !Array.isArray(raw.cards)) continue;
+          const set = cleanSet(raw);
           const idx = Store.data.sets.findIndex(s => s.id === set.id);
           if (idx >= 0) { Store.data.sets[idx] = set; replaced++; } else { Store.data.sets.push(set); added++; }
         }
-        if (d.stats) for (const k of ['days', 'newIntro', 'best']) Store.data.stats[k] = { ...(d.stats[k] || {}), ...Store.data.stats[k] };
+        if (d.stats) for (const k of ['days', 'newIntro', 'best']) Store.data.stats[k] = { ...cleanCounts(d.stats[k]), ...Store.data.stats[k] };
         Store.save(); toast(`${added} Sets hinzugefügt, ${replaced} aktualisiert`);
       }).catch(err => toast('Import fehlgeschlagen: ' + err.message, 4000));
       e.target.value = '';
