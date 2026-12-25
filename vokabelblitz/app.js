@@ -39,19 +39,74 @@ const CHARS = {
 
 /* ---------- Speicher ---------- */
 const DEFAULT_SETTINGS = { newPerDay: 20, ttsRate: 0.95, typos: true, retype: true, advanceMs: 650, autoSpeak: false, roundSize: 7 };
+const SETTING_RANGE = { newPerDay: [0, 500, 1], roundSize: [3, 30, 1], advanceMs: [0, 2000, 1], ttsRate: [0.5, 1.5, 0] };
+// Gültiger Wert einer Einstellung oder undefined (leeres Feld, falscher Typ)
+function cleanSetting(k, v) {
+  if (typeof DEFAULT_SETTINGS[k] === 'boolean') return typeof v === 'boolean' ? v : undefined;
+  if (!Object.hasOwn(SETTING_RANGE, k) || v === '' || v === null || typeof v === 'boolean' || !Number.isFinite(+v)) return undefined;
+  const [min, max, whole] = SETTING_RANGE[k], n = Math.min(max, Math.max(min, +v));
+  return whole ? Math.round(n) : n;
+}
+const cleanSettings = o => Object.fromEntries(Object.entries(DEFAULT_SETTINGS).map(([k, d]) => {
+  // 0 Karten pro Runde stammt aus einem geleerten Feld früherer Fassungen, nicht aus einer Wahl
+  const v = k === 'roundSize' && +o?.[k] <= 0 ? undefined : cleanSetting(k, o?.[k]);
+  return [k, v === undefined ? d : v];
+}));
+
+/* Zwei Tabs: Stände zusammenführen. base = letzter gemeinsamer Stand, mine = dieser Tab, theirs = im Speicher.
+   mine wird an Ort und Stelle geändert, weil offene Ansichten auf Sets und Karten zeigen.
+   Haben beide dasselbe Feld geändert, gilt dieser Tab. */
+const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+const isList = l => Array.isArray(l) && l.every(x => isObj(x) && typeof x.id === 'string');
+const WHOLE = ['srs', 'pin'], COUNTERS = ['days', 'newIntro'], LATEST = ['used', 'updated'];
+function merge(base, mine, theirs, key = '') {
+  if (same(theirs, base)) return mine;
+  if (isList(mine) && isList(theirs)) return mergeList(isList(base) ? base : [], mine, theirs);
+  if (isObj(mine) && isObj(theirs) && !WHOLE.includes(key)) {
+    const b = isObj(base) ? base : {};
+    for (const k of new Set([...Object.keys(mine), ...Object.keys(theirs)])) {
+      if (k === '__proto__') continue;
+      const inBase = Object.hasOwn(b, k);
+      if (!Object.hasOwn(mine, k)) { if (!inBase) mine[k] = theirs[k]; }
+      else if (!Object.hasOwn(theirs, k)) { if (inBase && same(mine[k], b[k])) delete mine[k]; }
+      else if (COUNTERS.includes(key)) mine[k] = mine[k] + theirs[k] - (b[k] || 0);
+      else if (key === 'best' && !same(mine[k], b[k]) && !same(theirs[k], b[k])) mine[k] = k.startsWith('match') ? Math.min(mine[k], theirs[k]) : Math.max(mine[k], theirs[k]);
+      else mine[k] = merge(b[k], mine[k], theirs[k], k);
+    }
+    return mine;
+  }
+  if (LATEST.includes(key)) return Math.max(mine || 0, theirs || 0);
+  return same(mine, base) ? theirs : mine;
+}
+// Gelöscht bleibt gelöscht, außer die andere Seite hat den Inhalt (nicht nur den Lernstand) geändert
+function mergeList(base, mine, theirs) {
+  const map = l => new Map(l.map(x => [x.id, x])); const b = map(base), t = map(theirs), m = map(mine);
+  const edited = (x, o) => ['updated', 'a', 'b', 'note', 'img', 'name'].some(k => x[k] !== o[k]);
+  const out = [];
+  for (const x of mine) {
+    const o = b.get(x.id), y = t.get(x.id);
+    if (y) out.push(merge(o, x, y)); else if (!o || edited(x, o)) out.push(x);
+  }
+  for (const y of theirs) { const o = b.get(y.id); if (!m.has(y.id) && (!o || edited(y, o))) out.push(y); }
+  mine.length = 0; for (const x of out) mine.push(x);
+  return mine;
+}
 const Store = {
   key: 'vokabelblitz.v1',
   data: null,
+  raw: null, // zuletzt gelesener oder geschriebener Text: der gemeinsame Stand mit anderen Tabs
   load() {
     let raw = null;
     try { raw = localStorage.getItem(this.key); this.data = JSON.parse(raw); } catch (e) { this.data = null; }
+    this.raw = raw;
     const usable = this.data && Array.isArray(this.data.sets);
     if (!usable) {
       // unlesbare Daten nie überschreiben, sondern beiseitelegen
       if (raw) try { localStorage.setItem(this.key + '.defekt', raw); } catch (e) { /* voll */ }
       this.data = { v: 2, sets: [sampleSet()], folders: [], stats: {}, ui: {} };
     }
-    this.data.settings = { ...DEFAULT_SETTINGS, ...(this.data.settings || {}) };
+    this.data.settings = cleanSettings(this.data.settings);
     this.data.stats = { days: {}, newIntro: {}, best: {}, ...(this.data.stats || {}) };
     this.data.ui = this.data.ui || {};
     this.data.folders = Array.isArray(this.data.folders) ? this.data.folders : [];
@@ -64,9 +119,27 @@ const Store = {
     }
     const ni = this.data.stats.newIntro;
     for (const k of Object.keys(ni)) if (k.includes(':') && !k.startsWith(today() + ':')) delete ni[k];
+    // sofort ablegen, sonst erzeugt ein zweiter Tab sein eigenes Beispiel-Set
+    if (raw === null) this.save();
+  },
+  // Änderungen eines anderen Tabs übernehmen; true, wenn es welche gab
+  sync() {
+    let raw = null, theirs = null, base = null;
+    try { raw = localStorage.getItem(this.key); } catch (e) { return false; }
+    if (raw === null || raw === this.raw) return false;
+    try { theirs = JSON.parse(raw); } catch (e) { /* unlesbar */ }
+    if (!theirs || !Array.isArray(theirs.sets)) {
+      try { localStorage.setItem(this.key + '.defekt', raw); } catch (e) { /* voll */ }
+      this.raw = raw; return false;
+    }
+    try { base = JSON.parse(this.raw); } catch (e) { /* kein gemeinsamer Stand */ }
+    merge(base || {}, this.data, theirs); this.data.settings = Object.assign(this.data.settings, cleanSettings(this.data.settings));
+    this.raw = raw; return true;
   },
   save() {
-    try { localStorage.setItem(this.key, JSON.stringify(this.data)); }
+    if (this.sync()) refreshSoon();
+    const next = JSON.stringify(this.data);
+    try { localStorage.setItem(this.key, next); this.raw = next; }
     catch (e) { toast('Speichern fehlgeschlagen – Speicher voll? Bitte Backup exportieren.', 5000); }
     updateBadge();
   },
@@ -510,6 +583,24 @@ function route() {
 }
 window.addEventListener('hashchange', route);
 
+// Anderer Tab hat gespeichert: Daten sofort übernehmen, Übersichten neu zeichnen, laufende Übungen und Eingaben nicht stören
+let refreshing = false, stale = false;
+function refresh() {
+  if (!stale || document.hidden) return;
+  const view = location.hash.slice(2).split('/')[0], a = document.activeElement;
+  if (!['', 'set', 'settings'].includes(view)) { stale = false; return; }
+  if ($('dialog[open]') || $('[data-selbar]:not([hidden])', app) || $('[data-search]', app)?.value || (app.contains(a) && a.matches('input,select,textarea'))) return;
+  stale = false; const y = window.scrollY;
+  refreshing = true; try { route(); } finally { refreshing = false; }
+  window.scrollTo(0, y);
+}
+function refreshSoon() { stale = true; clearTimeout(refreshSoon.t); refreshSoon.t = setTimeout(refresh, 150); }
+function checkOtherTabs() { if (Store.sync()) { updateBadge(); refreshSoon(); } else refresh(); }
+window.addEventListener('storage', e => { if (e.key === null || e.key === Store.key) checkOtherTabs(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkOtherTabs(); });
+window.addEventListener('pageshow', e => { if (e.persisted) checkOtherTabs(); });
+app.addEventListener('focusout', () => { if (stale) refreshSoon(); });
+
 /* ---------- Startseite ---------- */
 function setStats(set, d = null) {
   const u = d ? set.cards.filter(c => usable(c, d)).map(card => ({ card, d })) : allUnits(set); const n = u.length;
@@ -675,7 +766,8 @@ function viewSet(set) {
       Store.data.folders = Store.data.folders.filter(x => x.id !== fid); Store.save(); location.hash = '#/';
     }
   };
-  if (!set.virtual) { set.used = Date.now(); Store.save(); }
+  // nicht beim Neuzeichnen, sonst schaukeln sich zwei offene Tabs gegenseitig hoch
+  if (!set.virtual && !refreshing) { set.used = Date.now(); Store.save(); }
 }
 function exportSet(set) {
   const one = t => t.replace(/[\t\n]/g, ' ');
@@ -711,6 +803,7 @@ function parseImport(text, termSep, cardSep) {
 function viewEdit(set) {
   const isNew = !set;
   const draft = set ? JSON.parse(JSON.stringify(set)) : { id: uid(), title: '', desc: '', langA: '', langB: 'de-DE', dir: 'a', folder: '', exam: '', created: Date.now(), cards: [makeCard('', ''), makeCard('', ''), makeCard('', '')] };
+  const start = JSON.stringify(draft); // Stand beim Öffnen, zum Zusammenführen mit späteren Änderungen
   let dirty = false;
   const langOpts = v => LANGS.map(([c, n]) => `<option value="${c}" ${c === v ? 'selected' : ''}>${n}</option>`).join('');
   const rowPic = c => (c.img ? picHtml(c, null, 'thumb') : '');
@@ -791,10 +884,13 @@ function viewEdit(set) {
     const cards = draft.cards.map(c => ({ ...c, a: c.a.trim(), b: c.b.trim(), note: c.note.trim() })).filter(c => c.a || c.b || c.img);
     if (!draft.title.trim()) { toast('Bitte gib einen Titel ein'); $('[data-meta=title]', app).focus(); return; }
     // Lernstand zurücksetzen, wenn sich der Inhalt einer Karte geändert hat
-    const old = set ? Object.fromEntries(set.cards.map(c => [c.id, c])) : {};
+    const old = set ? Object.fromEntries(JSON.parse(start).cards.map(c => [c.id, c])) : {};
     for (const c of cards) { const o = old[c.id]; if (o && (o.a !== c.a || o.b !== c.b)) for (const d of ['a', 'b']) { c.p[d].learn = 0; c.p[d].h = ''; } }
     const result = { ...draft, title: draft.title.trim(), desc: draft.desc.trim(), cards, updated: Date.now() };
-    if (isNew) Store.data.sets.push(result); else Object.assign(set, result);
+    Store.sync();
+    const live = realSet(result.id); // fehlt, wenn das Set neu ist oder inzwischen woanders gelöscht wurde
+    if (live) { const now = JSON.parse(JSON.stringify(live)); merge(JSON.parse(start), Object.assign(live, result), now); }
+    else Store.data.sets.push(result);
     Store.save(); dirty = false; toast('Gespeichert'); location.hash = `#/set/${esc(result.id)}`;
   };
   app.onclick = e => {
@@ -1628,22 +1724,59 @@ async function makeBackup() {
 }
 async function restoreBackup(d) {
   if (!d || !Array.isArray(d.sets)) throw new Error('kein Vokabelblitz-Backup');
-  let added = 0, replaced = 0, pics = 0;
+  // Erst fragen, dann schreiben: Vorhandenes wird nie ungefragt ersetzt
+  Store.sync();
+  const core = x => { const { used, updated, created, ...rest } = x; return rest; };
+  const incoming = d.sets.filter(x => x && Array.isArray(x.cards)).map(cleanSet), folders = (Array.isArray(d.folders) ? d.folders : []).map(cleanFolder);
+  const clash = incoming.filter(x => { const have = realSet(x.id); return have && !same(core(cleanSet(have)), core(x)); });
+  const clashF = folders.filter(f => { const have = getFolder(f.id); return have && !same(cleanFolder(have), f); });
+  const settings = isObj(d.settings) ? cleanSettings(d.settings) : null, differ = settings && !same(settings, cleanSettings(S()));
+  const untouched = same(cleanSettings(S()), DEFAULT_SETTINGS);
+  let answer = { replace: false, settings: differ && untouched };
+  if (clash.length || clashF.length || (differ && !untouched)) {
+    answer = await restoreDialog(clash, clashF, differ && !untouched); if (!answer) return null;
+    if (differ && untouched) answer.settings = true;
+  }
+  let added = 0, replaced = 0, kept = 0, pics = 0;
   for (const [id, url] of Object.entries(d.images && typeof d.images === 'object' ? d.images : {})) {
     const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/]+=*)$/.exec(String(url)); if (!m || cleanRef(id) !== id || !id) continue;
     await Img.put(id, new Blob([Uint8Array.from(atob(m[2]), ch => ch.charCodeAt(0))], { type: m[1] })); pics++;
   }
-  for (const f of (Array.isArray(d.folders) ? d.folders : []).map(cleanFolder)) {
-    const have = getFolder(f.id); if (have) Object.assign(have, f); else Store.data.folders.push(f);
+  for (const f of folders) {
+    const have = getFolder(f.id); if (have) { if (answer.replace) Object.assign(have, f); } else Store.data.folders.push(f);
   }
-  for (const raw of d.sets) {
-    if (!raw || !Array.isArray(raw.cards)) continue;
-    const set = cleanSet(raw); if (set.folder && !getFolder(set.folder)) set.folder = '';
+  for (const set of incoming) {
+    if (set.folder && !getFolder(set.folder)) set.folder = '';
     const idx = Store.data.sets.findIndex(s => s.id === set.id);
-    if (idx >= 0) { Store.data.sets[idx] = set; replaced++; } else { Store.data.sets.push(set); added++; }
+    if (idx >= 0) { if (!clash.includes(set)) continue; if (answer.replace) { Store.data.sets[idx] = set; replaced++; } else kept++; } else { Store.data.sets.push(set); added++; }
   }
   if (d.stats) for (const k of ['days', 'newIntro', 'best']) Store.data.stats[k] = { ...cleanCounts(d.stats[k]), ...Store.data.stats[k] };
-  Store.save(); return { added, replaced, pics };
+  if (answer.settings) Object.assign(Store.data.settings, settings);
+  Store.save(); return { added, replaced, kept, pics, settings: !!answer.settings };
+}
+// Rückfrage beim Einspielen: { replace, settings } oder null bei Abbruch
+function restoreDialog(sets, folders, askSettings) {
+  const day = t => (t ? new Date(t).toLocaleDateString('de-DE', { day: 'numeric', month: 'short', year: 'numeric' }) : 'unbekannt');
+  const seen = s => Math.max(s.used || 0, s.updated || 0, ...s.cards.flatMap(c => [c.p.a.srs?.last || 0, c.p.b.srs?.last || 0]));
+  const some = sets.length + folders.length > 0;
+  return new Promise(res => {
+    const dlg = document.createElement('dialog'); dlg.className = 'dlg'; let out = null;
+    dlg.innerHTML = `<h2 style="margin-top:0">Backup einspielen</h2><div class="stack">
+      ${some ? `<p style="margin:0">Hiervon gibt es auf diesem Gerät schon einen anderen Stand:</p>
+      <ul class="small" style="margin:0;padding-left:20px;max-height:40vh;overflow:auto">${sets.map(s => `<li><b>${esc(s.title)}</b><br><span class="muted">hier: ${plural(realSet(s.id).cards.length, 'Karte', 'Karten')}, zuletzt ${day(seen(realSet(s.id)))} · Backup: ${plural(s.cards.length, 'Karte', 'Karten')}, zuletzt ${day(seen(s))}</span></li>`).join('')}${folders.map(f => `<li>📁 <b>${esc(f.name)}</b> <span class="muted">(Ordnername oder Prüfungsdatum)</span></li>`).join('')}</ul>
+      <p class="small muted" style="margin:0">Beim Ersetzen gehen die Karten und der Lernstand auf diesem Gerät für diese Sets verloren. Neue Sets aus dem Backup kommen in jedem Fall dazu.</p>` : ''}
+      ${askSettings ? '<label class="check"><input type="checkbox" data-set> Auch die Einstellungen aus dem Backup übernehmen</label>' : ''}
+      ${some ? '<button class="btn primary wide" data-x="keep">Hiesigen Stand behalten</button><button class="btn danger wide" data-x="replace">Durch Backup ersetzen</button>' : '<button class="btn primary wide" data-x="keep">Einspielen</button>'}
+      <button class="btn ghost wide" data-x="cancel">Abbrechen</button></div>`;
+    dlg.onclick = e => {
+      const x = e.target.closest('[data-x]')?.dataset.x; if (!x) return;
+      if (x !== 'cancel') out = { replace: x === 'replace', settings: !!$('[data-set]', dlg)?.checked };
+      dlg.close();
+    };
+    dlg.onclose = () => { dlg.remove(); res(out); };
+    cleanupFns.push(() => { if (dlg.open) dlg.close(); });
+    document.body.appendChild(dlg); dlg.showModal();
+  });
 }
 function viewSettings() {
   const s = S();
@@ -1676,17 +1809,29 @@ function viewSettings() {
   });
   app.oninput = e => {
     const k = e.target.dataset.s; if (!k) return;
-    const t = e.target; s[k] = t.type === 'checkbox' ? t.checked : +t.value;
+    const t = e.target, v = cleanSetting(k, t.type === 'checkbox' ? t.checked : t.value);
+    // leer oder beim Tippen noch außerhalb des Bereichs: letzter gültiger Wert bleibt
+    if (v === undefined || (t.type === 'number' && +t.value !== v)) return;
+    s[k] = v;
     if (k === 'advanceMs') $('[data-adv]', app).textContent = t.value + ' ms';
     if (k === 'ttsRate') $('[data-rate]', app).textContent = t.value;
     Store.save();
   };
   app.onchange = e => {
     if (e.target.dataset.s && e.target.type === 'checkbox') app.oninput(e);
+    if (e.target.dataset.s && e.target.type === 'number') {
+      const k = e.target.dataset.s, v = cleanSetting(k, e.target.value);
+      if (v !== undefined && v !== s[k]) { s[k] = v; Store.save(); }
+      e.target.value = s[k];
+    }
     if (e.target.matches('[data-file]')) {
       const f = e.target.files[0]; if (!f) return;
       f.text().then(txt => {
-        return restoreBackup(JSON.parse(txt)).then(r => toast(`${r.added} Sets hinzugefügt, ${r.replaced} aktualisiert${r.pics ? `, ${plural(r.pics, 'Bild', 'Bilder')}` : ''}`, 3500));
+        return restoreBackup(JSON.parse(txt)).then(r => {
+          if (!r) return toast('Nichts geändert');
+          if (location.hash === '#/settings') route();
+          toast([`${plural(r.added, 'Set', 'Sets')} hinzugefügt`, r.replaced && `${r.replaced} ersetzt`, r.kept && `${r.kept} behalten`, r.pics && plural(r.pics, 'Bild', 'Bilder'), r.settings && 'Einstellungen übernommen'].filter(Boolean).join(', '), 3500);
+        });
       }).catch(err => toast('Import fehlgeschlagen: ' + err.message, 4000));
       e.target.value = '';
     }
